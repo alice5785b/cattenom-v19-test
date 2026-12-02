@@ -50,7 +50,7 @@ serve(async (req) => {
   const { data: callerData, error: callerError } = await callerClient.auth.getUser(token);
   if (callerError || !callerData.user) return json({ error: "invalid_session" }, 401);
 
-  const { error: rpcError } = await callerClient.rpc("admin_delete_user_data", {
+  const { data: authUserId, error: rpcError } = await callerClient.rpc("admin_delete_user_data", {
     p_user_id: userId,
   });
   if (rpcError) {
@@ -61,10 +61,19 @@ serve(async (req) => {
 
   // La partie SQL est déjà terminée et atomique. Si Auth échoue, l'accès applicatif
   // est néanmoins retiré ; retourner un statut distinct pour permettre une reprise.
+  if (typeof authUserId !== "string" || !authUserId) {
+    return json({
+      success: false,
+      database_deleted: true,
+      auth_deleted: false,
+      error: "auth_user_id_missing",
+    }, 502);
+  }
+
   const adminClient = createClient(url, serviceKey, {
     auth: { persistSession: false, autoRefreshToken: false },
   });
-  const { error: authDeleteError } = await adminClient.auth.admin.deleteUser(userId);
+  const { error: authDeleteError } = await adminClient.auth.admin.deleteUser(authUserId);
   if (authDeleteError) {
     return json({
       success: false,
