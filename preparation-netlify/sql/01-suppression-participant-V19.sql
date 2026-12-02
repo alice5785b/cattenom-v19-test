@@ -15,6 +15,7 @@ declare
   v_is_admin boolean;
   v_date date;
   v_freed_dates date[];
+  v_affected_dates date[];
   v_today date := (timezone('Europe/Paris', now()))::date;
 begin
   if not public.me_is_admin() then
@@ -54,6 +55,13 @@ begin
     raise exception 'Compte Auth correspondant introuvable : suppression interrompue';
   end if;
 
+  -- Toutes les séances futures touchées doivent être verrouillées et leur file renumérotée.
+  select coalesce(array_agg(distinct b.session_date), '{}'::date[])
+    into v_affected_dates
+  from public.bookings b
+  where b.user_id = p_user_id
+    and b.session_date >= v_today;
+
   -- Seules les séances où une place booked est réellement libérée déclenchent une promotion.
   select coalesce(array_agg(distinct b.session_date), '{}'::date[])
     into v_freed_dates
@@ -63,7 +71,7 @@ begin
     and b.status = 'booked';
 
   -- Verrouiller les séances concernées avant toute suppression.
-  foreach v_date in array v_freed_dates loop
+  foreach v_date in array v_affected_dates loop
     perform pg_advisory_xact_lock(hashtext(v_date::text));
   end loop;
 
@@ -98,6 +106,10 @@ begin
       );
     end if;
 
+  end loop;
+
+  -- Renuméroter aussi les files des séances où la personne était uniquement en attente.
+  foreach v_date in array v_affected_dates loop
     perform public.resequence_waitlist(v_date);
   end loop;
 
