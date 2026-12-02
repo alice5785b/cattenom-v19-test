@@ -1,83 +1,45 @@
-# V19 — Préparation de la suppression définitive d'un participant
+# V19 — Suppression d'un participant
 
-## Statut
-Document de préparation uniquement. Aucune migration n'a été exécutée sur Supabase.
-Cible exclusive : projet V19 de test `uqyvfkjgitufaxmswjzv`, branche GitHub `v19-preparation-production`.
-Ne jamais exécuter sur V18 ou sur le projet de production.
+## Périmètre
+- Projet V19 uniquement : `uqyvfkjgitufaxmswjzv`.
+- Branche de préparation : `v19-preparation-production`.
+- Ne jamais exécuter sur V18 ni sur la production.
+- Aucun SQL n'a encore été exécuté et l'Edge Function n'a pas encore été déployée.
 
-## Comportement validé
-- Suppression définitive de l'identité Supabase Auth et de la ligne `public.allowed_users`.
-- Refus de supprimer son propre compte ou un autre administrateur.
-- Annulation des réservations futures, qu'elles soient `booked` ou `waitlist`.
-- Journalisation avant suppression avec nom, e-mail, statut précédent et auteur `admin`.
-- Pour chaque séance libérée par une réservation `booked`, promotion de la première personne en attente selon `position NULLS LAST, created_at`, puis renumérotation de la file.
-- Conservation des réservations passées et des noms affichés dans les historiques.
-- Conservation du nom du créateur des séances exceptionnelles même après suppression de son compte.
-- Confirmation explicite dans l'interface d'administration.
+## Comportement demandé
+Le bouton de l'interface affiche simplement **Supprimer**.
 
-## Ordre impératif de réalisation
+La suppression retire :
+- le compte correspondant dans Supabase Auth ;
+- la ligne du participant dans `public.allowed_users` ;
+- toutes ses réservations passées et futures, en statut `booked` ou `waitlist` ;
+- toutes ses lignes d'historique d'annulation.
 
-### 1. Précontrôles SQL — lecture seule
-Avant toute migration, contrôler :
-- toutes les réservations dont `bookings.full_name` serait impossible à renseigner ;
-- les réservations avec `user_id IS NULL` ;
-- les éventuels doublons de réservations par participant et séance ;
-- les séances futures avec réservations `booked` et `waitlist` ;
-- les noms des contraintes FK réelles ;
-- les signatures et droits EXECUTE des RPC concernées.
+Les séances exceptionnelles créées par ce participant restent en place. Leur colonne `created_by` est mise à NULL afin de permettre la suppression du participant.
 
-Ne pas poursuivre si une réservation ne peut pas recevoir un nom fiable.
+Protections obligatoires :
+- impossible de supprimer son propre compte ;
+- impossible de supprimer un autre administrateur ;
+- impossible de lancer la suppression sans session administrateur valide ;
+- si le compte Auth correspondant n'est pas retrouvé, la suppression SQL est interrompue.
 
-### 2. Colonnes de conservation
-Ajouter `bookings.full_name` et la renseigner depuis `allowed_users` avant de modifier la FK.
-Ajouter `extra_sessions.created_by_name` et la renseigner depuis `allowed_users`.
-Vérifier que toutes les lignes historiques disposent d'un nom avant de rendre la colonne de réservation obligatoire.
+Pour chaque séance future où le participant occupait une place `booked`, une personne en attente est promue si une place est disponible (capacité 20). Les files d'attente de toutes les séances futures touchées sont ensuite renumérotées. La suppression d'une personne uniquement en liste d'attente ne déclenche pas de promotion.
 
-### 3. Clés étrangères
-Seulement après validation des colonnes de conservation :
-- rendre `bookings.user_id` nullable ;
-- remplacer la FK `bookings.user_id → allowed_users.id ON DELETE CASCADE` par `ON DELETE SET NULL` ;
-- remplacer la FK `extra_sessions.created_by → allowed_users.id ON DELETE NO ACTION` par `ON DELETE SET NULL`.
-Les colonnes de nom restent les références historiques.
+## Fichiers préparés
+1. `sql/01-suppression-participant-V19.sql` : crée la RPC transactionnelle `admin_delete_user_data(uuid)`.
+2. `supabase/functions/delete-user/index.ts` : appelle la RPC avec le JWT de l'administrateur puis supprime le compte Auth via la clé service-role conservée côté serveur.
+3. `index.html` : bouton **Supprimer**, confirmation expliquant que toutes les réservations et tout l'historique seront effacés.
 
-### 4. RPC à adapter et tester
-Les fonctions suivantes ne doivent plus dépendre d'une jointure obligatoire vers `allowed_users` pour afficher l'historique :
-- `admin_session_attendees`
-- `admin_session_detail`
-- `session_participants`
+## Ordre de mise en œuvre à respecter
+1. Vérifier que le SQL Editor ouvert correspond bien au projet V19 `uqyvfkjgitufaxmswjzv`.
+2. Exécuter le fichier SQL ci-dessus.
+3. Déployer l'Edge Function `delete-user` sur ce même projet V19 avec les secrets Supabase fournis automatiquement à l'environnement Edge Function.
+4. Vérifier les droits d'exécution de la RPC et les journaux de l'Edge Function.
+5. Tester avec un compte participant de test : suppression d'une réservation future `booked` avec promotion, suppression d'une réservation `waitlist` sans promotion, suppression des lignes d'annulation, conservation d'une séance exceptionnelle, refus d'auto-suppression et refus de suppression d'un administrateur.
+6. Vérifier que le compte Auth est supprimé et que l'utilisateur ne peut plus se connecter.
 
-Les fonctions d'inscription doivent enregistrer le nom au moment de la réservation :
-- `book_session`
-- `admin_book_user`
+## Point de vigilance technique
+La suppression SQL et la suppression Auth ne forment pas une transaction distribuée. Si l'appel Auth échoue après le nettoyage SQL, l'Edge Function renvoie une erreur partielle. Il faudra prévoir une reprise administrative de la suppression Auth avant d'utiliser cette fonctionnalité en production.
 
-La fonction de suppression de données doit être une RPC transactionnelle protégée par `me_is_admin()`. Elle doit verrouiller chaque séance avec `pg_advisory_xact_lock(hashtext(session_date::text))`, insérer les traces d'annulation avant de supprimer les réservations, promouvoir une seule personne si une place `booked` est libérée, puis appeler la logique de réordonnancement de la file.
-
-### 5. Edge Function delete-user
-Créer `supabase/functions/delete-user/index.ts` (dans l'arborescence de déploiement retenue).
-- Vérifier le JWT du demandeur avec `auth.getUser(token)`.
-- Vérifier que le demandeur est un administrateur actif dans `allowed_users`.
-- Appeler la RPC de suppression avec le JWT de l'administrateur (ne pas appeler une RPC fondée sur `auth.uid()` avec la clé service seule).
-- Supprimer ensuite l'utilisateur Auth avec le client service-role.
-- Ne jamais exposer la clé service-role dans le navigateur ou dans le dépôt.
-- Retourner des erreurs explicites et permettre une reprise si la suppression Auth échoue après le nettoyage SQL.
-
-### 6. Interface
-Dans `index.html`, remplacer le bouton « Archiver » par « Supprimer définitivement ».
-Appeler `sb.functions.invoke('delete-user', { body: { user_id: id } })`.
-Afficher une confirmation explicite mentionnant l'annulation des réservations futures et la conservation des historiques.
-Ne pas modifier les autres éléments de l'interface.
-
-## Tests obligatoires avant toute bascule
-1. Suppression refusée pour soi-même.
-2. Suppression refusée pour un autre administrateur.
-3. Suppression d'un participant avec une réservation future `booked` : annulation tracée et promotion du premier de la file.
-4. Suppression d'un participant uniquement en liste d'attente : annulation tracée, file renumérotée sans promotion indue.
-5. Suppression avec plusieurs séances futures.
-6. Historique passé toujours visible avec le nom du participant supprimé.
-7. Journal des annulations toujours complet.
-8. Séance exceptionnelle créée par le participant toujours conservée avec son nom de créateur.
-9. Auth supprimé et connexion refusée.
-10. Aucune modification du projet V18 et aucune publication en production.
-
-## Limites actuelles
-Les définitions SQL complètes de `admin_session_attendees`, `admin_session_detail`, `session_participants`, `book_session` et `admin_book_user` doivent être relues avant d'écrire leur remplacement exact. La définition de `cancel_booking` fournie confirme la règle de promotion ; `resequence_waitlist` ne fait que renuméroter et ne promeut personne.
+## État
+Préparation GitHub uniquement. Aucun changement Supabase, aucun déploiement Edge Function, aucune publication Netlify et aucune modification V18/production.
