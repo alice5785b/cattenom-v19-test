@@ -14,6 +14,7 @@ declare
   v_email text;
   v_is_admin boolean;
   v_date date;
+  v_freed_dates date[];
   v_today date := (timezone('Europe/Paris', now()))::date;
 begin
   if not public.me_is_admin() then
@@ -53,14 +54,16 @@ begin
     raise exception 'Compte Auth correspondant introuvable : suppression interrompue';
   end if;
 
-  -- Verrouiller toutes les séances futures concernées avant toute suppression.
-  for v_date in
-    select distinct b.session_date
-    from public.bookings b
-    where b.user_id = p_user_id
-      and b.session_date >= v_today
-    order by b.session_date
-  loop
+  -- Seules les séances où une place booked est réellement libérée déclenchent une promotion.
+  select coalesce(array_agg(distinct b.session_date), '{}'::date[])
+    into v_freed_dates
+  from public.bookings b
+  where b.user_id = p_user_id
+    and b.session_date >= v_today
+    and b.status = 'booked';
+
+  -- Verrouiller les séances concernées avant toute suppression.
+  foreach v_date in array v_freed_dates loop
     perform pg_advisory_xact_lock(hashtext(v_date::text));
   end loop;
 
@@ -77,14 +80,9 @@ begin
   delete from public.bookings
   where user_id = p_user_id;
 
-  -- Une place booked libérée par séance future : promouvoir une seule personne.
-  for v_date in
-    select distinct b.session_date
-    from public.bookings b
-    where b.session_date >= v_today
-      and b.status = 'waitlist'
-    order by b.session_date
-  loop
+  -- Promouvoir une personne uniquement pour chaque séance où ce participant
+  -- occupait une place booked future.
+  foreach v_date in array v_freed_dates loop
     -- La promotion n'est requise que si une place est disponible.
     if (select count(*) from public.bookings
         where session_date = v_date and status = 'booked') < 20 then
