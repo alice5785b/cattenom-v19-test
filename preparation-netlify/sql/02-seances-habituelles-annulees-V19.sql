@@ -19,6 +19,11 @@ security definer
 set search_path = public, pg_temp
 as $$
 begin
+  -- Même verrou par date que book_session et admin_book_user.
+  -- Une réservation concurrente attendra la fin de l'annulation, puis
+  -- constatera que la séance est annulée (ou sera archivée par celle-ci).
+  perform pg_advisory_xact_lock(hashtext(new.session_date::text));
+
   if exists (
     select 1
     from public.session_exceptions e
