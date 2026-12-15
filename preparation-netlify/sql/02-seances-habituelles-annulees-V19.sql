@@ -1,22 +1,22 @@
 -- V19 uniquement — séances habituelles annulées
--- À exécuter dans le SQL Editor du projet Supabase V19 (uqyvfkjgitufaxmswjzv).
--- Ne pas exécuter sur V18. Ne pas déployer tant que les contrôles ne sont pas validés.
+-- Projet Supabase V19 : uqyvfkjgitufaxmswjzv
+-- Préparation uniquement : relire ce fichier avant exécution.
+-- Ne jamais exécuter sur V18.
 
 begin;
 
--- Conserver la date réellement programmée au moment de l'annulation
--- (elle peut être différente de original_date si la séance avait été déplacée).
+-- Mémorise la date réellement planifiée au moment de l'annulation.
+-- Indispensable lorsqu'une séance habituelle avait été déplacée.
 alter table public.session_exceptions
   add column if not exists cancelled_session_date date;
 
--- Bloquer toute nouvelle inscription sur une séance habituelle annulée.
--- Ce trigger couvre les insertions participant et administrateur sans réécrire
--- les fonctions book_session/admin_book_user existantes.
+-- Protection centralisée : bloque toute nouvelle réservation ou tout
+-- changement de date vers une séance habituelle annulée, y compris via RPC admin.
 create or replace function public.v19_reject_cancelled_regular_booking()
 returns trigger
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, pg_temp
 as $$
 begin
   if exists (
@@ -34,28 +34,33 @@ $$;
 drop trigger if exists v19_reject_cancelled_regular_booking_insert on public.bookings;
 drop trigger if exists v19_reject_cancelled_regular_booking_update on public.bookings;
 
--- PostgreSQL n'autorise pas une liste de colonnes UPDATE OF combinée
--- à l'événement INSERT dans un même trigger.
 create trigger v19_reject_cancelled_regular_booking_insert
 before insert on public.bookings
 for each row execute function public.v19_reject_cancelled_regular_booking();
 
 create trigger v19_reject_cancelled_regular_booking_update
 before update of session_date on public.bookings
-for each row execute function public.v19_reject_cancelled_regular_booking();
+for each row
+when (old.session_date is distinct from new.session_date)
+execute function public.v19_reject_cancelled_regular_booking();
 
--- Annuler une séance habituelle : archiver toutes les inscriptions et la liste
--- d'attente, sans promotion, puis supprimer les lignes actives.
+-- Annule une séance habituelle.
+-- Les deux dates (origine et date effective) sont verrouillées dans un ordre
+-- déterministe, puis l'exception est relue sous verrou pour détecter un
+-- déplacement concurrent. Les réservations sont archivées puis supprimées,
+-- sans promotion de la liste d'attente.
 create or replace function public.admin_cancel_regular_session(p_original_date date)
 returns void
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, pg_temp
 as $$
 declare
   v_session_date date;
+  v_check_session_date date;
   v_is_cancelled boolean;
   v_today date := (now() at time zone 'Europe/Paris')::date;
+  v_lock_date date;
 begin
   if not public.me_is_admin() then
     raise exception 'Administrateur requis';
@@ -70,11 +75,35 @@ begin
     raise exception 'Impossible de modifier une séance passée';
   end if;
 
-  -- Verrouiller la date d'origine avant de lire l'exception.
-  perform pg_advisory_xact_lock(hashtext(p_original_date::text));
+  -- Première lecture sans verrou : déterminer les dates à verrouiller.
+  select
+    e.is_cancelled,
+    coalesce(e.new_date, e.cancelled_session_date, e.original_date)
+  into v_is_cancelled, v_session_date
+  from public.session_exceptions e
+  where e.original_date = p_original_date;
 
-  select e.is_cancelled, coalesce(e.new_date, e.cancelled_session_date, e.original_date)
-    into v_is_cancelled, v_session_date
+  if coalesce(v_is_cancelled, false) then
+    raise exception 'Cette séance est déjà annulée';
+  end if;
+
+  v_session_date := coalesce(v_session_date, p_original_date);
+
+  -- Même ordre de prise des verrous pour les deux dates.
+  for v_lock_date in
+    select distinct d
+    from unnest(array[p_original_date, v_session_date]) as dates(d)
+    order by d
+  loop
+    perform pg_advisory_xact_lock(hashtext(v_lock_date::text));
+  end loop;
+
+  -- Relire l'exception sous verrou. Si elle a changé depuis la première
+  -- lecture, on arrête proprement : l'administrateur pourra recommencer.
+  select
+    e.is_cancelled,
+    coalesce(e.new_date, e.cancelled_session_date, e.original_date)
+  into v_is_cancelled, v_check_session_date
   from public.session_exceptions e
   where e.original_date = p_original_date
   for update;
@@ -83,22 +112,24 @@ begin
     raise exception 'Cette séance est déjà annulée';
   end if;
 
-  v_session_date := coalesce(v_session_date, p_original_date);
+  v_check_session_date := coalesce(v_check_session_date, p_original_date);
 
-  -- Verrouiller aussi la date effective. Les réservations concurrentes sont
-  -- ainsi sérialisées avec cette annulation. Si les deux dates diffèrent,
-  -- l'ordre lexical évite de prendre les deux verrous dans un ordre variable.
-  if v_session_date <> p_original_date then
-    perform pg_advisory_xact_lock(hashtext(least(v_session_date, p_original_date)::text));
-    perform pg_advisory_xact_lock(hashtext(greatest(v_session_date, p_original_date)::text));
+  if v_check_session_date <> v_session_date then
+    raise exception 'La séance vient d’être déplacée. Actualisez puis recommencez l’annulation.';
   end if;
 
-  -- Archive des personnes inscrites et en attente. Aucun changement de statut
-  -- dans bookings : le trigger de promotion de file d'attente ne se déclenche pas.
+  -- Archive toutes les personnes inscrites et en liste d'attente.
+  -- L'INSERT et le DELETE ne modifient aucun statut : aucune promotion n'est déclenchée.
   insert into public.booking_cancellations
     (session_date, user_id, full_name, email, previous_status, cancelled_by, cancelled_at)
   select
-    b.session_date, b.user_id, u.full_name, u.email, b.status, 'admin', now()
+    b.session_date,
+    b.user_id,
+    u.full_name,
+    u.email,
+    b.status,
+    'admin',
+    now()
   from public.bookings b
   join public.allowed_users u on u.id = b.user_id
   where b.session_date = v_session_date;
@@ -119,12 +150,12 @@ begin
 end;
 $$;
 
--- Identité d'une séance : sait retrouver une séance annulée via sa date effective.
+-- Identifie une séance habituelle active, déplacée ou annulée.
 create or replace function public.admin_session_identity(p_session_date date)
 returns jsonb
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, pg_temp
 as $$
 declare
   v_extra public.extra_sessions%rowtype;
@@ -135,9 +166,11 @@ begin
     raise exception 'Administrateur requis';
   end if;
 
-  select * into v_extra
+  select *
+  into v_extra
   from public.extra_sessions
-  where session_date = p_session_date and is_cancelled = false;
+  where session_date = p_session_date
+    and is_cancelled = false;
 
   if found then
     return jsonb_build_object(
@@ -148,7 +181,7 @@ begin
   end if;
 
   select e.original_date, e.is_cancelled
-    into v_origin, v_cancelled
+  into v_origin, v_cancelled
   from public.session_exceptions e
   where (e.is_cancelled = false and e.new_date = p_session_date)
      or (e.is_cancelled = true
@@ -157,9 +190,10 @@ begin
   limit 1;
 
   if v_origin is null then
-    select original_date into v_origin
-    from public.session_exceptions
-    where original_date = p_session_date
+    select e.original_date, e.is_cancelled
+    into v_origin, v_cancelled
+    from public.session_exceptions e
+    where e.original_date = p_session_date
     limit 1;
   end if;
 
@@ -171,38 +205,21 @@ begin
 end;
 $$;
 
--- RPC participant : séances habituelles annulées à venir.
+-- RPC participant : dates des séances habituelles annulées à venir.
 create or replace function public.v19_test_cancelled_regular_sessions()
-returns table(session_date date, original_date date)
-language sql
-security definer
-set search_path = public
-as $$
-  select
-    coalesce(e.cancelled_session_date, e.original_date) as session_date,
-    e.original_date
-  from public.session_exceptions e
-  where e.is_cancelled = true
-    and coalesce(e.cancelled_session_date, e.original_date) >=
-        (now() at time zone 'Europe/Paris')::date
-  order by coalesce(e.cancelled_session_date, e.original_date);
-$$;
-
--- RPC administration : séances annulées à venir, avec date d'origine pour rétablir.
-create or replace function public.admin_list_cancelled_regular_sessions()
 returns table(session_date date, original_date date)
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, pg_temp
 as $$
 begin
-  if not public.me_is_admin() then
-    raise exception 'Administrateur requis';
+  if public.me_allowed_id() is null then
+    raise exception 'Accès non autorisé';
   end if;
 
   return query
   select
-    coalesce(e.cancelled_session_date, e.original_date) as session_date,
+    coalesce(e.cancelled_session_date, e.original_date),
     e.original_date
   from public.session_exceptions e
   where e.is_cancelled = true
@@ -212,8 +229,38 @@ begin
 end;
 $$;
 
--- Accès RPC : les fonctions de lecture restent appelables par les utilisateurs
--- authentifiés ; la RPC d'administration vérifie elle-même le rôle.
+-- RPC administration : mêmes dates, avec date d'origine pour le rétablissement.
+create or replace function public.admin_list_cancelled_regular_sessions()
+returns table(session_date date, original_date date)
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+begin
+  if not public.me_is_admin() then
+    raise exception 'Administrateur requis';
+  end if;
+
+  return query
+  select
+    coalesce(e.cancelled_session_date, e.original_date),
+    e.original_date
+  from public.session_exceptions e
+  where e.is_cancelled = true
+    and coalesce(e.cancelled_session_date, e.original_date) >=
+        (now() at time zone 'Europe/Paris')::date
+  order by coalesce(e.cancelled_session_date, e.original_date);
+end;
+$$;
+
+-- Droits RPC : authentification obligatoire ; les fonctions admin vérifient
+-- également le rôle administrateur à l'intérieur de leur code.
+revoke all on function public.v19_reject_cancelled_regular_booking() from public, anon, authenticated;
+revoke all on function public.v19_test_cancelled_regular_sessions() from public, anon;
+revoke all on function public.admin_list_cancelled_regular_sessions() from public, anon;
+revoke all on function public.admin_session_identity(date) from public, anon;
+revoke all on function public.admin_cancel_regular_session(date) from public, anon;
+
 grant execute on function public.v19_test_cancelled_regular_sessions() to authenticated;
 grant execute on function public.admin_list_cancelled_regular_sessions() to authenticated;
 grant execute on function public.admin_session_identity(date) to authenticated;
