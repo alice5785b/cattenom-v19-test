@@ -154,6 +154,67 @@ begin
 end;
 $$;
 
+-- Rétablit une séance annulée sans restaurer les anciennes inscriptions.
+-- Le verrou global est partagé avec le déplacement et l'annulation.
+create or replace function public.admin_restore_regular_session(p_original_date date)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $
+declare
+  v_today date := (now() at time zone 'Europe/Paris')::date;
+begin
+  if not public.me_is_admin() then
+    raise exception 'Administrateur requis';
+  end if;
+
+  if p_original_date is null
+     or extract(isodow from p_original_date) not in (1, 4) then
+    raise exception 'La séance doit être un lundi ou un jeudi';
+  end if;
+
+  if p_original_date < v_today then
+    raise exception 'Impossible de rétablir une séance passée';
+  end if;
+
+  perform pg_advisory_xact_lock(194817, 1);
+  perform pg_advisory_xact_lock(hashtext(p_original_date::text));
+
+  if not exists (
+    select 1
+    from public.session_exceptions
+    where original_date = p_original_date
+      and is_cancelled = true
+  ) then
+    raise exception 'Aucune séance annulée à cette date';
+  end if;
+
+  if exists (
+    select 1
+    from public.extra_sessions
+    where session_date = p_original_date
+      and is_cancelled = false
+  ) then
+    raise exception 'Une séance exceptionnelle existe déjà à cette date';
+  end if;
+
+  if exists (
+    select 1
+    from public.session_exceptions
+    where new_date = p_original_date
+      and original_date <> p_original_date
+      and is_cancelled = false
+  ) then
+    raise exception 'Une autre séance a déjà été déplacée à cette date';
+  end if;
+
+  delete from public.session_exceptions
+  where original_date = p_original_date
+    and is_cancelled = true;
+end;
+$;
+
 -- Identifie une séance habituelle active, déplacée ou annulée.
 create or replace function public.admin_session_identity(p_session_date date)
 returns jsonb
