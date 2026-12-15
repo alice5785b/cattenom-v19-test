@@ -75,6 +75,10 @@ begin
     raise exception 'Impossible de modifier une séance passée';
   end if;
 
+  -- Même verrou global que admin_move_regular_session et le rétablissement.
+  -- Il sérialise toutes les modifications administratives du calendrier.
+  perform pg_advisory_xact_lock(194817, 1);
+
   -- Première lecture sans verrou : déterminer les dates à verrouiller.
   select
     e.is_cancelled,
@@ -213,7 +217,7 @@ security definer
 set search_path = public, pg_temp
 as $$
 begin
-  if public.me_allowed_id() is null then
+  if auth.uid() is null then
     raise exception 'Accès non autorisé';
   end if;
 
