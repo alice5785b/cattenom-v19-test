@@ -213,7 +213,7 @@ begin
   where original_date = p_original_date
     and is_cancelled = true;
 end;
-$;
+$$;
 
 -- Identifie une séance habituelle active, déplacée ou annulée.
 create or replace function public.admin_session_identity(p_session_date date)
