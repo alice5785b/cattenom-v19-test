@@ -20,7 +20,14 @@ where n.nspname = 'public'
     'admin_book_user',
     'get_upcoming_sessions',
     'v19_test_visible_sessions',
-    'admin_session_overview'
+    'admin_session_overview',
+    'admin_move_regular_session',
+    'cancel_booking',
+    'admin_remove_user',
+    'me_is_admin',
+    'admin_session_attendees',
+    'admin_session_cancellations',
+    'admin_session_history'
   )
 order by p.proname, arguments;
 
@@ -63,3 +70,73 @@ where connamespace = 'public'::regnamespace
     'public.allowed_users'::regclass
   )
 order by table_name::text, conname;
+
+
+-- 4) RLS activé et politiques existantes sur les tables concernées.
+select
+  n.nspname as schema_name,
+  c.relname as table_name,
+  c.relrowsecurity as rls_enabled,
+  c.relforcerowsecurity as rls_forced,
+  coalesce(json_agg(json_build_object(
+    'policy', p.polname,
+    'command', p.polcmd,
+    'roles', p.polroles,
+    'using', pg_get_expr(p.polqual, p.polrelid),
+    'with_check', pg_get_expr(p.polwithcheck, p.polrelid)
+  )) filter (where p.polname is not null), '[]'::json) as policies
+from pg_class c
+join pg_namespace n on n.oid = c.relnamespace
+left join pg_policy p on p.polrelid = c.oid
+where n.nspname = 'public'
+  and c.relname in ('session_exceptions','bookings','booking_cancellations','allowed_users','extra_sessions')
+group by n.nspname, c.relname, c.relrowsecurity, c.relforcerowsecurity
+order by c.relname;
+
+-- 5) Droits de lecture/écriture des rôles utilisés par l'application.
+select
+  table_name,
+  has_table_privilege('anon', 'public.' || table_name, 'SELECT') as anon_select,
+  has_table_privilege('authenticated', 'public.' || table_name, 'SELECT') as auth_select,
+  has_table_privilege('authenticated', 'public.' || table_name, 'INSERT') as auth_insert,
+  has_table_privilege('authenticated', 'public.' || table_name, 'UPDATE') as auth_update,
+  has_table_privilege('authenticated', 'public.' || table_name, 'DELETE') as auth_delete
+from (values
+  ('session_exceptions'),
+  ('bookings'),
+  ('booking_cancellations'),
+  ('allowed_users'),
+  ('extra_sessions')
+) as t(table_name)
+order by table_name;
+
+-- 6) Droits EXECUTE des RPC utilisées pour annuler et rétablir.
+select
+  p.proname as function_name,
+  pg_get_function_identity_arguments(p.oid) as arguments,
+  has_function_privilege('anon', p.oid, 'EXECUTE') as anon_execute,
+  has_function_privilege('authenticated', p.oid, 'EXECUTE') as authenticated_execute,
+  pg_get_userbyid(p.proowner) as function_owner,
+  p.prosecdef as security_definer
+from pg_proc p
+join pg_namespace n on n.oid = p.pronamespace
+where n.nspname = 'public'
+  and p.proname in (
+    'admin_cancel_regular_session',
+    'admin_restore_regular_session',
+    'admin_move_regular_session',
+    'admin_session_identity',
+    'admin_list_cancelled_regular_sessions',
+    'v19_test_cancelled_regular_sessions',
+    'book_session',
+    'cancel_booking',
+    'admin_book_user',
+    'admin_remove_user',
+    'me_is_admin'
+  )
+order by p.proname, arguments;
+
+-- 7) Vérifie que le projet connecté est bien le projet attendu.
+select current_database() as database_name,
+       current_user as sql_editor_role,
+       current_setting('request.jwt.claim.role', true) as request_role;
