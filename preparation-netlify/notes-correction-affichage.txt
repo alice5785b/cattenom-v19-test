@@ -1,0 +1,1 @@
+Correction visuelle V19 : badge rouge ANNULÉE ajouté devant le statut côté participants.
