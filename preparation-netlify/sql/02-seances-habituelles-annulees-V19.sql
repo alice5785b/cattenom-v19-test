@@ -161,8 +161,8 @@ returns void
 language plpgsql
 security definer
 set search_path = public, pg_temp
-as $
- declare
+as $$
+declare
   v_today date := (now() at time zone 'Europe/Paris')::date;
 begin
   if not public.me_is_admin() then
