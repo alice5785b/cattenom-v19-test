@@ -31,9 +31,17 @@ begin
 end;
 $$;
 
-drop trigger if exists v19_reject_cancelled_regular_booking on public.bookings;
-create trigger v19_reject_cancelled_regular_booking
-before insert or update of session_date on public.bookings
+drop trigger if exists v19_reject_cancelled_regular_booking_insert on public.bookings;
+drop trigger if exists v19_reject_cancelled_regular_booking_update on public.bookings;
+
+-- PostgreSQL n'autorise pas une liste de colonnes UPDATE OF combinée
+-- à l'événement INSERT dans un même trigger.
+create trigger v19_reject_cancelled_regular_booking_insert
+before insert on public.bookings
+for each row execute function public.v19_reject_cancelled_regular_booking();
+
+create trigger v19_reject_cancelled_regular_booking_update
+before update of session_date on public.bookings
 for each row execute function public.v19_reject_cancelled_regular_booking();
 
 -- Annuler une séance habituelle : archiver toutes les inscriptions et la liste
@@ -62,7 +70,7 @@ begin
     raise exception 'Impossible de modifier une séance passée';
   end if;
 
-  -- Verrouiller la date d'origine, puis retrouver la date actuellement planifiée.
+  -- Verrouiller la date d'origine avant de lire l'exception.
   perform pg_advisory_xact_lock(hashtext(p_original_date::text));
 
   select e.is_cancelled, coalesce(e.new_date, e.cancelled_session_date, e.original_date)
@@ -77,8 +85,13 @@ begin
 
   v_session_date := coalesce(v_session_date, p_original_date);
 
-  -- Verrouillage de la date effective pour éviter une course avec les réservations.
-  perform pg_advisory_xact_lock(hashtext(v_session_date::text));
+  -- Verrouiller aussi la date effective. Les réservations concurrentes sont
+  -- ainsi sérialisées avec cette annulation. Si les deux dates diffèrent,
+  -- l'ordre lexical évite de prendre les deux verrous dans un ordre variable.
+  if v_session_date <> p_original_date then
+    perform pg_advisory_xact_lock(hashtext(least(v_session_date, p_original_date)::text));
+    perform pg_advisory_xact_lock(hashtext(greatest(v_session_date, p_original_date)::text));
+  end if;
 
   -- Archive des personnes inscrites et en attente. Aucun changement de statut
   -- dans bookings : le trigger de promotion de file d'attente ne se déclenche pas.
