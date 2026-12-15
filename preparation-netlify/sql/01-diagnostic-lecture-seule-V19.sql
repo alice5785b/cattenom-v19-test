@@ -69,7 +69,7 @@ where connamespace = 'public'::regnamespace
     'public.booking_cancellations'::regclass,
     'public.allowed_users'::regclass
   )
-order by table_name::text, conname;
+order by conrelid::regclass::text, conname;
 
 
 -- 4) RLS activé et politiques existantes sur les tables concernées.
